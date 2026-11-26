@@ -2,7 +2,7 @@
 
 Before, ``database is locked (another Hermes process held the state.db write lock for over 60s)``
 identified the victim only; every Hermes process has the DB open, so the descriptor scan could not
-single out the writer. ``/proc/locks`` can.
+single out the writer. ``/proc/locks`` can on Linux; ``F_GETLK`` on the lock bytes can on macOS.
 """
 
 import io
@@ -34,6 +34,16 @@ def test_parse_proc_locks_keeps_only_write_locks_on_our_inodes_and_decodes_the_w
     ]
 
 
+def test_parse_proc_locks_keeps_a_reader_of_a_rollback_journal_database():
+    inodes = {(os.makedev(0x103, 0x02), 4228330): ""}
+    text = textwrap.dedent("""\
+        1: POSIX  ADVISORY  READ 4242 103:02:4228330 1073741826 1073742335
+        2: POSIX  ADVISORY  READ 4343 103:02:4228330 1073741824 1073741824
+    """)
+    assert parse_proc_locks(text, inodes) == []
+    assert parse_proc_locks(text, inodes, rollback=True) == [(4242, "SHARED range (reader, rollback journal)", "")]
+
+
 @pytest.mark.platforms("linux")
 def test_holder_skipped_by_one_proc_locks_pass_is_still_named(tmp_path, monkeypatch):
     """/proc/locks is served over several read()s, so churn elsewhere can skip an entry in one pass."""
@@ -50,11 +60,21 @@ def test_holder_skipped_by_one_proc_locks_pass_is_still_named(tmp_path, monkeypa
     assert len(lines) == 1 and f"PID {os.getpid()} " in lines[0] and "RESERVED" in lines[0], lines
 
 
-@pytest.mark.platforms("linux")
-def test_live_writer_in_another_process_is_named_by_pid(tmp_path):
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize(
+    ("journal", "hold", "kind"),
+    [
+        ("wal", 'c.execute("BEGIN IMMEDIATE"); c.execute("INSERT INTO t VALUES (1)")', "WAL write"),
+        pytest.param(
+            "delete", 'c.execute("BEGIN"); c.execute("SELECT * FROM t").fetchall()', "SHARED range (reader",
+            id="rollback-reader-blocks-writers-2026-11-27",
+        ),
+    ],
+)
+def test_live_lock_holder_in_another_process_is_named_by_pid(tmp_path, journal, hold, kind):
     db = tmp_path / "state.db"
     conn = sqlite3.connect(db)
-    conn.execute("PRAGMA journal_mode=wal")
+    conn.execute(f"PRAGMA journal_mode={journal}")
     conn.execute("CREATE TABLE t(x)")
     conn.commit()
     conn.close()
@@ -63,8 +83,7 @@ def test_live_writer_in_another_process_is_named_by_pid(tmp_path):
         [sys.executable, "-c", textwrap.dedent(f"""
             import sqlite3, sys, time
             c = sqlite3.connect({str(db)!r}, isolation_level=None)
-            c.execute("BEGIN IMMEDIATE")
-            c.execute("INSERT INTO t VALUES (1)")
+            {hold}
             print("held", flush=True)
             time.sleep(30)
         """)],
@@ -79,7 +98,7 @@ def test_live_writer_in_another_process_is_named_by_pid(tmp_path):
             if lines:
                 break
             time.sleep(0.05)
-        assert any(f"PID {holder.pid} " in line and "WAL write" in line for line in lines), lines
+        assert any(f"PID {holder.pid} " in line and kind in line for line in lines), lines
     finally:
         holder.kill()
         holder.wait()
