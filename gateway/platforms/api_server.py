@@ -49,7 +49,7 @@ _STATIC_FEATURE_FLAGS = {
     "run_status": True, "run_events_sse": True, "run_stop": True, "run_steer": True,
     "run_approval_response": True, "tool_progress_events": True, "approval_events": True,
     "session_resources": True, "model_options": True, "session_chat": True,
-    "session_chat_streaming": True, "session_fork": True, "session_model_lock": True,
+    "session_chat_streaming": True, "session_fork": True, "session_rewind": True, "session_model_lock": True,
     "reasoning_streaming": True,
     "admin_config_rw": False, "jobs_admin": False, "memory_write_api": False,
     "skills_api": True, "audio_api": False, "realtime_voice": False,
@@ -75,6 +75,7 @@ _CAPABILITY_ENDPOINTS = (
     ("session_delete", ("DELETE", "/api/sessions/{session_id}")),
     ("session_messages", ("GET", "/api/sessions/{session_id}/messages")),
     ("session_fork", ("POST", "/api/sessions/{session_id}/fork")),
+    ("session_rewind", ("POST", "/api/sessions/{session_id}/rewind")),
     ("session_chat", ("POST", "/api/sessions/{session_id}/chat")),
     ("session_chat_stream", ("POST", "/api/sessions/{session_id}/chat/stream")),
     ("session_model_lock", ("POST", "/api/sessions/{session_id}/model")))
@@ -1581,6 +1582,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             ("DELETE", "/api/sessions/{session_id}", self._handle_delete_session),
             ("GET", "/api/sessions/{session_id}/messages", self._handle_session_messages),
             ("POST", "/api/sessions/{session_id}/fork", self._handle_fork_session),
+            ("POST", "/api/sessions/{session_id}/rewind", self._handle_rewind_session),
             ("POST", "/api/sessions/{session_id}/chat", self._handle_session_chat),
             ("POST", "/api/sessions/{session_id}/chat/stream", self._handle_session_chat_stream),
             ("POST", "/api/sessions/{session_id}/model", self._handle_session_model_lock),
@@ -2794,6 +2796,60 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return _error_response(str(exc), 400, code="invalid_title")
         fork = _session_row(f) if (f := await sessions.get(fork_id)) else {"id": fork_id, "parent_session_id": source_id}
         return web.json_response({"object": "hermes.session", "session": self._session_response(fork)}, status=201)
+
+    @_require_auth
+    async def _handle_rewind_session(self, request: web.Request) -> web.Response:
+        """POST /api/sessions/{session_id}/rewind: rewind the active transcript to before a user turn."""
+        session_id = request.match_info["session_id"]
+        _, err = await self._get_existing_session_or_404(session_id)
+        if err:
+            return err
+        body, err = await self._read_json_body(request)
+        if err:
+            return err
+        store = self._store_beside(await self._ensure_store_async())
+        if store is None:
+            return self._session_db_unavailable()
+        resolved_id = await store.aio.lineage.resolve_resume_target(session_id)
+
+        raw_msg_id = body.get("message_id")
+        raw_ordinal = body.get("user_ordinal")
+        if raw_msg_id is not None:
+            if isinstance(raw_msg_id, bool) or not isinstance(raw_msg_id, int) or raw_msg_id <= 0:
+                return _error_response("message_id must be a positive integer", 400, code="invalid_rewind_target")
+            rows = await store.aio.messages.read_transcript(resolved_id, TranscriptRead(view=TranscriptView.ACTIVE))
+            wire_rows = [r.as_wire_row() for r in rows]
+            from session_rules.turns import user_indices
+            u_idxs = user_indices(wire_rows)
+            ordinal = next((ord_i for ord_i, idx in enumerate(u_idxs) if wire_rows[idx].get("id") == raw_msg_id), None)
+            if ordinal is None:
+                return _error_response(f"Rewind target not found in active transcript: {raw_msg_id}", 404, code="rewind_target_unavailable")
+        elif raw_ordinal is not None:
+            if isinstance(raw_ordinal, bool) or not isinstance(raw_ordinal, int):
+                return _error_response("user_ordinal must be an integer", 400, code="invalid_rewind_target")
+            ordinal = raw_ordinal
+        else:
+            return _error_response("message_id or user_ordinal is required", 400, code="invalid_rewind_target")
+
+        from persistence.conversation.messages import RewindTargetUnavailable
+        from persistence.core.errors import RewindRefused
+        try:
+            outcome = await store.aio.messages.rewind_user_turn(resolved_id, ordinal)
+        except SessionWriteGuarded as exc:
+            return _error_response(str(exc), 409, code="session_active_turn")
+        except RewindTargetUnavailable as exc:
+            return _error_response(str(exc), 404, code="rewind_target_unavailable")
+        except RewindRefused as exc:
+            return _error_response(str(exc), 409, code="rewind_refused")
+        session_row = _session_row(s) if (s := await store.aio.sessions.get(resolved_id)) else {"id": resolved_id}
+        return web.json_response({
+            "object": "hermes.session.rewind",
+            "session_id": resolved_id,
+            "rewound_count": outcome.rewound_count,
+            "turns_undone": outcome.turns_undone,
+            "live_text": outcome.live_text,
+            "session": self._session_response(session_row),
+        })
 
     async def _prepare_session_chat(self, request: web.Request) -> tuple:
         """Shared prelude for /api/sessions/{id}/chat[/stream]: header/body validation, then
